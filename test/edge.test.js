@@ -915,3 +915,70 @@ test('an error from before anything was sent is no "S3 did not answer" warning',
     }
   }
 });
+
+test('a file that reached the size limit before its upload starts is refused, and nothing is sent', async () => {
+  // Without Multer: only the event tells it, as with a stream that has no `truncated` field.
+  for (const sign of ['event', 'field']) {
+    const s3 = fakeClient();
+    const storage = multerS3({ s3, bucket: 'b', ...slowKey });
+    const stream = new PassThrough();
+    const pending = handle(storage, request(), { stream, originalname: 'big' });
+    stream.write(Buffer.alloc(1000));
+    if (sign === 'event') stream.emit('limit');
+    else stream.truncated = true;
+    stream.end();
+    const result = await pending;
+    assert.equal(result.code, 'LIMIT_FILE_SIZE', sign);
+    assert.deepEqual(s3.sent, [], sign);
+  }
+  // With Multer, and option functions that answer late.
+  const app = await setup({ storage: slowKey, limits: { fileSize: 1000 } });
+  const { body } = await post(app.base, '/one', [{ name: 'big.bin', data: pattern(5000) }]);
+  await sleep(100);
+  assert.equal(body.error, 'LIMIT_FILE_SIZE');
+  assert.deepEqual(app.fake.ops(), []);
+  await app.close();
+});
+
+test('after a failure, the option functions are not even asked for the later files', async () => {
+  let asked = 0;
+  const s3 = fakeClient((op, input) => (input.Key === 'bad' ? new Error('S3 is busy') : undefined));
+  const storage = multerS3({
+    s3,
+    bucket: 'b',
+    key: (req, file, cb) => {
+      asked += 1;
+      cb(null, file.originalname);
+    },
+  });
+  const file = (name) => ({ stream: Readable.from([Buffer.from('x')]), originalname: name });
+  const req = request();
+  assert.equal((await handle(storage, req, file('bad'))).message, 'S3 is busy');
+  assert.equal((await handle(storage, req, file('later'))).code, 'ERR_REQUEST_FAILED');
+  assert.equal(asked, 1);
+});
+
+test('an answer of S3 that is called a timeout is still an answer: no warning', async (t) => {
+  const warnings = collectWarnings(t);
+  // S3 answers 400 RequestTimeout when the client sent its data too slowly: nothing was made.
+  const answered = () =>
+    Object.assign(new Error('Your socket connection to the server was not read from in time'), {
+      name: 'RequestTimeout',
+      code: 'ETIMEDOUT',
+      $metadata: { httpStatusCode: 400 },
+    });
+  for (const [failing, size] of [
+    ['PutObject', 10],
+    ['CreateMultipartUpload', 6 * MB],
+    ['CompleteMultipartUpload', 6 * MB],
+  ]) {
+    const s3 = fakeClient((op) => (op === failing ? answered() : undefined));
+    const storage = multerS3({ s3, bucket: 'b', key: (req, file, cb) => cb(null, 'k') });
+    const result = await handle(storage, request(), {
+      stream: Readable.from([Buffer.alloc(size)]),
+    });
+    await sleep(20);
+    assert.equal(result.name, 'RequestTimeout', failing);
+    assert.deepEqual(warnings, [], failing);
+  }
+});

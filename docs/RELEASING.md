@@ -122,7 +122,8 @@ GitHub.
    `latest` is still the empty placeholder, and `npm install` without `@next`
    installs that. Announce the package only after step 10.
 
-7. Try the prerelease in a real application, first with `dryRun: true`.
+7. Try the prerelease in a real application that uploads to S3, with a small, a large and an
+   empty file, and a file over the size limit.
 8. Leave prerelease mode on a branch, merge, and merge the version pull request
    that follows (`1.0.0`):
 
