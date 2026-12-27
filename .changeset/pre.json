@@ -1,0 +1,10 @@
+{
+  "mode": "pre",
+  "tag": "next",
+  "initialVersions": {
+    "multer-s3-upload": "0.0.0"
+  },
+  "changesets": [
+    "first-release"
+  ]
+}
