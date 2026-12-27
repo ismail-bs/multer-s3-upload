@@ -1,0 +1,27 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problems: do not open an issue.** Use Security → Report a vulnerability. A file that is stored although its upload failed or was cut is a security problem.
+        Never paste access keys, bucket names you want to keep private, or real personal data.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: package, Multer, @aws-sdk/client-s3, Express or NestJS, Node.js
+      placeholder: 1.0.0, Multer 2.5.0, @aws-sdk/client-s3 3.1000.0, Express 5.3.0, Node.js 24
+    validations: { required: true }
+  - type: textarea
+    id: setup
+    attributes:
+      label: The multerS3({ ... }) options and the multer({ ... }) limits, without keys
+      render: js
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: The upload (size and kind of file), expected and actual result
+    validations: { required: true }
