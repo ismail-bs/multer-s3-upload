@@ -1,6 +1,6 @@
 {
   "name": "multer-s3-upload",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Multer storage engine for Amazon S3 with AWS SDK v3: streams uploads to S3, reports the real file size, detects current file types, and leaves nothing behind when an upload fails.",
   "keywords": [
     "multer",
