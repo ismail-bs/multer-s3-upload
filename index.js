@@ -114,15 +114,20 @@ function autoContentType(req, file, cb) {
     // stop that other reader for ever, with the request left open.
     const shared = source.listenerCount('data') > 0;
     replacement.write(firstChunk);
-    source.pipe(replacement);
     if (shared) {
-      const onPause = () => {
-        const unread =
-          replacement.writableNeedDrain &&
-          replacement.readableFlowing === null &&
-          replacement.listenerCount('readable') === 0;
-        if (!unread) return;
-        release();
+      // Fed by hand, not with `pipe`: what a paused pipe reports differs
+      // between Node.js versions (Node.js 20 emits no 'pause' here).
+      const feed = (chunk) => {
+        if (replacement.write(chunk)) return;
+        const read =
+          replacement.readableFlowing !== null || replacement.listenerCount('readable') > 0;
+        if (read) {
+          // A slow reader: wait for it, as a pipe would.
+          source.pause();
+          replacement.once('drain', () => source.resume());
+          return;
+        }
+        stop();
         // It no longer gets the whole file, so it must not look like one to
         // a reader that comes later: an error, never a file cut short.
         entry.error = Object.assign(
@@ -130,12 +135,16 @@ function autoContentType(req, file, cb) {
           { code: 'ERR_STREAM_NOT_READ' },
         );
         replacement.on('error', () => {});
-        source.unpipe(replacement);
         replacement.destroy(entry.error);
-        source.resume();
       };
-      const release = () => source.off('pause', onPause).off('close', release);
-      source.on('pause', onPause).once('close', release);
+      const end = () => {
+        stop();
+        replacement.end();
+      };
+      const stop = () => source.off('data', feed).off('end', end).off('close', stop);
+      source.on('data', feed).once('end', end).once('close', stop);
+    } else {
+      source.pipe(replacement);
     }
     handOver(replacement);
     done(
