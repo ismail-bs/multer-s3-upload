@@ -213,6 +213,12 @@ after a stop during the last request) is removed with its version id, so no old 
 behind a delete marker. For that, your key needs the right `s3:DeleteObjectVersion` as well as
 `s3:DeleteObject`. Without it the removal fails, and the warning above tells you. One case is left: when the AWS SDK repeated the request for a small file after no answer, the first attempt may have written a version that no answer has named. The warning says so.
 
+A file that your own code refuses after the upload stays in the bucket: a check in the route
+handler, a form that fails validation, an error thrown later. The file is stored before your handler
+runs, and the package cannot see what happens there. Refuse by size with `limits.fileSize`, which
+stops the upload itself. For everything else, delete the object where you refuse it, with `bucket`
+and `key` of `req.file` (and `versionId` on a bucket with versioning).
+
 A lifecycle rule that removes incomplete multipart uploads after some days is a good safety net
 for every bucket.
 

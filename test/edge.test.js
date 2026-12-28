@@ -682,7 +682,7 @@ test('AUTO_CONTENT_TYPE called twice at once: one answer for both, and the reque
   }
 });
 
-test('what a custom client throws reaches the caller as it is', async () => {
+test('what a custom client throws reaches the caller as it is, and nothing thrown becomes an error', async () => {
   const frozen = Object.freeze(new Error('frozen'));
   for (const thrown of [frozen, 'a text', 7, undefined, null]) {
     for (const [failing, size] of [
@@ -706,7 +706,12 @@ test('what a custom client throws reaches the caller as it is', async () => {
         ),
       );
       assert.equal(result.info, undefined, failing);
-      assert.equal(result.error, thrown, `${failing}: ${String(thrown)}`);
+      // Nothing thrown is still a failure: without an error Multer would call the file stored.
+      if (thrown === undefined || thrown === null) {
+        assert.equal(result.error.code, 'ERR_NO_ERROR', `${failing}: ${String(thrown)}`);
+      } else {
+        assert.equal(result.error, thrown, `${failing}: ${String(thrown)}`);
+      }
     }
   }
   // And an error of the SDK gets nothing added to it.
@@ -981,4 +986,230 @@ test('an answer of S3 that is called a timeout is still an answer: no warning', 
     assert.equal(result.name, 'RequestTimeout', failing);
     assert.deepEqual(warnings, [], failing);
   }
+});
+
+test('a part that a custom client rejects with nothing: an error, and the upload is not completed without it', async () => {
+  for (const thrown of [undefined, null, 0, '']) {
+    const sent = [];
+    const s3 = {
+      config: {},
+      send: async (command) => {
+        const op = command.constructor.name.replace(/Command$/, '');
+        sent.push(op + (command.input.PartNumber || ''));
+        if (op === 'UploadPart' && command.input.PartNumber === 1) throw thrown;
+        return { ETag: '"e"', UploadId: 'u1' };
+      },
+    };
+    const result = await new Promise((resolve) =>
+      multerS3({ s3, bucket: 'b', ...byName })._handleFile(
+        request(),
+        { stream: Readable.from([Buffer.alloc(11 * MB)]), originalname: 'k' },
+        (error, info) => resolve({ error, info }),
+      ),
+    );
+    assert.equal(result.info, undefined, String(thrown));
+    assert.equal(result.error.code, 'ERR_NO_ERROR', String(thrown));
+    assert.ok(!sent.includes('CompleteMultipartUpload'), sent.join());
+    assert.equal(sent.at(-1), 'AbortMultipartUpload', sent.join());
+  }
+});
+
+test('an option function that throws nothing: an error, not a stored file', async () => {
+  for (const option of ['key', 'contentType']) {
+    const s3 = fakeClient();
+    const storage = multerS3({
+      s3,
+      bucket: 'b',
+      [option]: () => {
+        throw undefined;
+      },
+    });
+    const result = await new Promise((resolve) =>
+      storage._handleFile(request(), { stream: Readable.from([Buffer.alloc(10)]) }, (error, info) =>
+        resolve({ error, info }),
+      ),
+    );
+    assert.equal(result.info, undefined, option);
+    assert.equal(result.error.code, 'ERR_NO_ERROR', option);
+    assert.deepEqual(s3.sent, [], option);
+  }
+});
+
+test('AUTO_CONTENT_TYPE called from the key function, and a contentType function that makes its own stream from file.stream: the whole file', async (t) => {
+  const AUTO = multerS3.AUTO_CONTENT_TYPE;
+  const key = (req, file, cb) =>
+    AUTO(req, file, (error, mime) =>
+      cb(error, `${file.originalname}.${String(mime).split('/')[1]}`),
+    );
+  // The way of `multer-s3`: read `file.stream`, hand over a stream made from it.
+  const contentType = (req, file, cb) =>
+    cb(null, 'application/pdf', file.stream.pipe(new PassThrough()));
+  const app = await setup({ storage: { key, contentType } });
+  t.after(() => app.close());
+  for (const size of [1, 1000, 65536, 100000, 300000, 12 * MB]) {
+    const data = Buffer.concat([Buffer.from('%PDF-1.7 '), pattern(size)]);
+    const answer = await Promise.race([
+      post(app.base, '/one', [{ name: `f${size}`, data }]),
+      sleep(8000).then(() => ({ status: 'no answer' })),
+    ]);
+    assert.equal(answer.status, 200, String(size));
+    assert.equal(answer.body.file.size, data.length, String(size));
+    assert.ok(app.fake.objects.get(`b/f${size}.pdf`).body.equals(data), String(size));
+  }
+  const empty = await post(app.base, '/one', [{ name: 'empty', data: Buffer.alloc(0) }]);
+  assert.equal(empty.status, 200);
+  assert.equal(empty.body.file.size, 0);
+  const open = [...app.fake.uploads.values()].filter((upload) => upload.state === 'open');
+  assert.equal(open.length, 0);
+});
+
+test('after a direct AUTO_CONTENT_TYPE call, file.stream is the whole file, and a second call gives the same answer', async () => {
+  const source = new PassThrough();
+  const file = {};
+  // As Multer defines it: not writable.
+  Object.defineProperty(file, 'stream', { configurable: true, enumerable: false, value: source });
+  const first = new Promise((resolve) =>
+    multerS3.AUTO_CONTENT_TYPE({}, file, (error, mime, stream) => resolve({ mime, stream })),
+  );
+  source.write(Buffer.from('%PDF-1.7 abc'));
+  source.end(Buffer.from('def'));
+  const one = await first;
+  assert.equal(file.stream, one.stream);
+  const two = await new Promise((resolve) =>
+    multerS3.AUTO_CONTENT_TYPE({}, file, (error, mime, stream) => resolve({ mime, stream })),
+  );
+  assert.equal(two.stream, one.stream);
+  assert.equal(two.mime, 'application/pdf');
+  const chunks = [];
+  for await (const chunk of file.stream) chunks.push(chunk);
+  assert.equal(Buffer.concat(chunks).toString(), '%PDF-1.7 abcdef');
+});
+
+test('a client that leaves when the request was parsed but not read to its end: the upload stops and is aborted', async () => {
+  // Multer 2.0.x does not destroy the file stream then. `complete` is true
+  // here: S3 was slower than the client, and the last bytes still waited.
+  for (const [fields, stops] of [
+    [{ complete: true, readableEnded: false }, true],
+    [{ complete: false, readableEnded: false }, true],
+    [{ complete: true, readableEnded: true }, false],
+    [{ complete: true }, false],
+  ]) {
+    const s3 = fakeClient();
+    const storage = multerS3({ s3, bucket: 'b', ...byName });
+    const req = request(fields);
+    const stream = new PassThrough({ highWaterMark: 16 * MB });
+    const pending = handle(storage, req, { stream, originalname: 'k' });
+    stream.write(Buffer.alloc(6 * MB));
+    await sleep(30);
+    req.emit('close');
+    await sleep(30);
+    if (!stops) stream.end(Buffer.alloc(10));
+    const result = await Promise.race([pending, sleep(3000).then(() => 'never ended')]);
+    if (stops) {
+      assert.equal(result.code, 'ECONNRESET', JSON.stringify(fields));
+      assert.equal(s3.sent.at(-1), 'AbortMultipartUpload', JSON.stringify(fields));
+    } else {
+      assert.equal(result.size, 6 * MB + 10, JSON.stringify(fields));
+    }
+    stream.destroy();
+  }
+});
+
+test('a file handed over after such a request has closed is refused at once', async () => {
+  const s3 = fakeClient();
+  const storage = multerS3({ s3, bucket: 'b', ...byName });
+  const req = request({ complete: true, readableEnded: false, destroyed: true });
+  const result = await handle(storage, req, { stream: Readable.from([Buffer.alloc(10)]) });
+  assert.equal(result.code, 'ERR_REQUEST_FAILED');
+  assert.deepEqual(s3.sent, []);
+});
+
+test('an S3Client whose send was replaced: a request without an answer still gives the warning', async (t) => {
+  const { S3Client } = require('@aws-sdk/client-s3');
+  const warnings = collectWarnings(t);
+  for (const [failing, size, what] of [
+    ['PutObject', 10, /an object may be in/],
+    ['CreateMultipartUpload', 6 * MB, /an unfinished multipart upload may be in/],
+    ['CompleteMultipartUpload', 6 * MB, /an object may be in/],
+  ]) {
+    warnings.length = 0;
+    const s3 = new S3Client({ region: 'us-east-1' });
+    s3.send = async (command) => {
+      if (command.constructor.name === failing + 'Command') {
+        throw Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+      }
+      return { ETag: '"e"', UploadId: 'u1' };
+    };
+    const result = await handle(multerS3({ s3, bucket: 'b', ...byName }), request(), {
+      stream: Readable.from([Buffer.alloc(size)]),
+      originalname: 'k',
+    });
+    await sleep(20);
+    assert.equal(result.name, 'TimeoutError', failing);
+    assert.equal(warnings.length, 1, `${failing}: ${JSON.stringify(warnings)}`);
+    assert.equal(warnings[0][0], 'MULTER_S3_UPLOAD_LEFTOVER');
+    assert.match(warnings[0][1], what);
+  }
+});
+
+test('an option function that calls AUTO_CONTENT_TYPE without waiting, while contentType pipes file.stream: the request ends with the whole file', async (t) => {
+  const AUTO = multerS3.AUTO_CONTENT_TYPE;
+  const app = await setup({
+    storage: {
+      ...byName,
+      metadata: (req, file, cb) => {
+        AUTO(req, file, () => {});
+        cb(null, { a: '1' });
+      },
+      contentType: (req, file, cb) =>
+        cb(null, 'application/pdf', file.stream.pipe(new PassThrough())),
+    },
+  });
+  t.after(() => app.close());
+  for (const size of [0, 1000, 100000, 300000, 12 * MB]) {
+    const data = size ? Buffer.concat([Buffer.from('%PDF-1.7 '), pattern(size)]) : Buffer.alloc(0);
+    const answer = await Promise.race([
+      post(app.base, '/one', [{ name: `f${size}`, data }]),
+      sleep(8000).then(() => ({ status: 'no answer' })),
+    ]);
+    assert.equal(answer.status, 200, String(size));
+    assert.equal(answer.body.file.size, data.length, String(size));
+    assert.ok(app.fake.objects.get(`b/f${size}`).body.equals(data), String(size));
+  }
+});
+
+test('README: a file that the route handler refuses after the upload stays in the bucket, and limits.fileSize stops it before', async (t) => {
+  const express = require('express5');
+  const multer = require('multer');
+  const base = await setup();
+  const upload = multer({
+    storage: multerS3({ s3: base.client, bucket: 'b', ...byName }),
+    limits: { fileSize: 2000 },
+  });
+  const app = express();
+  app.post('/refuse', upload.single('file'), (req, res) => {
+    if (req.file.size > 1000) return res.status(400).json({ error: 'too large for this route' });
+    res.json({ file: req.file });
+  });
+  app.use((err, req, res, next) => {
+    res.status(413).json({ error: err.code });
+    void next;
+  });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+    await base.close();
+  });
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const refused = await post(url, '/refuse', [{ name: 'by-handler', data: Buffer.alloc(1500) }]);
+  assert.equal(refused.status, 400);
+  assert.equal(base.fake.objects.get('b/by-handler').body.length, 1500);
+  const limited = await post(url, '/refuse', [{ name: 'by-limit', data: Buffer.alloc(2500) }]);
+  assert.equal(limited.status, 413);
+  assert.equal(limited.body.error, 'LIMIT_FILE_SIZE');
+  await sleep(50);
+  assert.equal(base.fake.objects.has('b/by-limit'), false);
 });

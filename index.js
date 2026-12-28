@@ -79,6 +79,25 @@ function autoContentType(req, file, cb) {
   // chunk is in it, and `file.stream` alone would be a file without its start.
   const entry = { waiting: [cb], error: null, mime: undefined, stream: undefined };
   replacements.set(source, entry);
+  // From here on the file is whole only in the stream made below. Code that
+  // runs later and reads `file.stream` again (another option function that
+  // builds its own stream from it) would get a file without its start, stored
+  // as if it were complete. So `file.stream` becomes that stream. Multer
+  // defines the property as not writable, hence `defineProperty`.
+  const handOver = (replacement) => {
+    replacements.set(replacement, entry);
+    if (file.stream !== source) return;
+    try {
+      Object.defineProperty(file, 'stream', {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value: replacement,
+      });
+    } catch {
+      // A frozen file object: the callers that pass the stream on still work.
+    }
+  };
   const done = (error, mime, replacement) => {
     source.off('data', onData).off('end', onEnd).off('error', onError).off('close', onClose);
     const waiting = entry.waiting;
@@ -89,8 +108,36 @@ function autoContentType(req, file, cb) {
   // wraps this function pipes that stream further.
   const onData = (firstChunk) => {
     const replacement = new PassThrough();
+    // Somebody else reads `file.stream` already (an option function that
+    // piped it before this call got its first bytes). A pipe slows the source
+    // down to its slowest reader, so a replacement that nobody reads would
+    // stop that other reader for ever, with the request left open.
+    const shared = source.listenerCount('data') > 0;
     replacement.write(firstChunk);
     source.pipe(replacement);
+    if (shared) {
+      const onPause = () => {
+        const unread =
+          replacement.writableNeedDrain &&
+          replacement.readableFlowing === null &&
+          replacement.listenerCount('readable') === 0;
+        if (!unread) return;
+        release();
+        // It no longer gets the whole file, so it must not look like one to
+        // a reader that comes later: an error, never a file cut short.
+        entry.error = Object.assign(
+          new Error('The stream of AUTO_CONTENT_TYPE was not read while file.stream was read'),
+          { code: 'ERR_STREAM_NOT_READ' },
+        );
+        replacement.on('error', () => {});
+        source.unpipe(replacement);
+        replacement.destroy(entry.error);
+        source.resume();
+      };
+      const release = () => source.off('pause', onPause).off('close', release);
+      source.on('pause', onPause).once('close', release);
+    }
+    handOver(replacement);
     done(
       null,
       detect(Buffer.isBuffer(firstChunk) ? firstChunk : Buffer.from(firstChunk)),
@@ -102,6 +149,7 @@ function autoContentType(req, file, cb) {
   const onEnd = () => {
     const replacement = new PassThrough();
     replacement.end();
+    handOver(replacement);
     done(null, detect(Buffer.alloc(0)), replacement);
   };
   const onError = (error) => done(error);
@@ -147,9 +195,17 @@ function collect(storage, req, file, cb) {
         if (--pending === 0) finish(null);
       });
     } catch (error) {
-      finish(error);
+      finish(error || thrownNothing());
     }
   }
+}
+
+// `throw undefined` in an option function. To Multer, a callback without an
+// error means that the file is stored, so a failure always needs an error.
+function thrownNothing() {
+  return Object.assign(new Error('An option function failed without an error'), {
+    code: 'ERR_NO_ERROR',
+  });
 }
 
 function clientGone() {
@@ -269,10 +325,12 @@ function requestState(req) {
       // Multer 2.0.x neither ends nor destroys a file stream when the client
       // disconnects in the middle of a file, so the upload would wait for ever
       // with its parts stored in S3. The request itself says what happened: it
-      // closes without being complete.
+      // closes without being complete, or (S3 slower than the client) complete
+      // but not read to its end: Node.js then drops the bytes that still
+      // waited, and the file stream never ends either.
       req.once('close', () => {
         // The state of the run that is current when the request closes.
-        if (req.complete === false) failRequest(created.state, clientGone());
+        if (cutOff(req)) failRequest(created.state, clientGone());
       });
     }
   }
@@ -287,8 +345,14 @@ function requestState(req) {
   entry.state = state;
   // With an asynchronous fileFilter, Multer 2.0.x can hand over a file after
   // the client has left: the 'close' above will not come a second time.
-  if (req.destroyed === true && req.complete === false) state.failed = true;
+  if (req.destroyed === true && cutOff(req)) state.failed = true;
   return state;
+}
+
+// `readableEnded` is compared with false, not with "not true": a request
+// object that is no stream (a test double) has neither field and is not cut.
+function cutOff(req) {
+  return req.complete === false || req.readableEnded === false;
 }
 
 function failRequest(state, error) {
@@ -443,7 +507,7 @@ S3Storage.prototype._handleFile = function (req, file, cb) {
       // Thrown after it had already answered: the upload is on its way and
       // must not end as a stored file next to an error.
       if (upload) upload.abort(error);
-      else finish(error);
+      else finish(error || thrownNothing());
     }
   });
 };
